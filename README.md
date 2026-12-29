@@ -1,6 +1,6 @@
 # PipeWire Manager
 
-**PipeWire Manager** is a lightweight GTK3 utility for managing PipeWire virtual audio devices, filter chains, routing, and presets. It is designed to be simple, keyboard- and screen-reader-friendly (Orca), and safe for your system audio stack—avoiding broken static configs in PipeWire/WirePlumber directories.
+**PipeWire Manager** is a lightweight GTK3 utility for managing PipeWire virtual audio devices, filter chains, routing, and presets. It is designed to be simple, keyboard- and screen-reader-friendly, and safe for your system audio stack—avoiding broken static configs in PipeWire/WirePlumber directories.
 
 ## Key Features
 
