@@ -408,6 +408,13 @@ class PipeWireManagerWindow(Gtk.Window):
         self.spin_rn_vad.set_value(50.0)
         self.spin_rn_vad.connect("value-changed", self._on_live_simple_changed)
 
+        self.lbl_df_atten = Gtk.Label(label="Attenuation Limit (dB):", xalign=0)
+        self.spin_df_atten = Gtk.SpinButton.new_with_range(0.0, 100.0, 1.0)
+        self.spin_df_atten.set_value(100.0)
+        self.spin_df_atten.connect("value-changed", self._on_live_simple_changed)
+        self.lbl_df_atten.set_mnemonic_widget(self.spin_df_atten)
+        self.spin_df_atten.get_accessible().set_name("Attenuation Limit (dB)")
+
         self.lbl_comp = Gtk.Label(label="Threshold (dB) / Ratio:", xalign=0)
         self.comp_box = Gtk.Box(spacing=6)
         self.spin_comp_th = Gtk.SpinButton.new_with_range(-40.0, 0.0, 0.5)
@@ -450,6 +457,8 @@ class PipeWireManagerWindow(Gtk.Window):
         grid.attach(self.comp_box, 1, 9, 2, 1)
         grid.attach(self.lbl_lim, 0, 10, 1, 1)
         grid.attach(self.spin_lim, 1, 10, 1, 1)
+        grid.attach(self.lbl_df_atten, 0, 11, 1, 1)
+        grid.attach(self.spin_df_atten, 1, 11, 1, 1)
 
         frame.add(grid)
         box.pack_start(frame, False, False, 0)
@@ -490,6 +499,8 @@ class PipeWireManagerWindow(Gtk.Window):
             (self.spin_delay, kind == "delay"),
             (self.lbl_rn_vad, kind == "rnnoise"),
             (self.spin_rn_vad, kind == "rnnoise"),
+            (self.lbl_df_atten, kind == "deepfilter"),
+            (self.spin_df_atten, kind == "deepfilter"),
             (self.lbl_comp, kind == "compressor"),
             (self.comp_box, kind == "compressor"),
             (self.lbl_lim, kind == "limiter"),
@@ -543,6 +554,8 @@ class PipeWireManagerWindow(Gtk.Window):
             core.set_node_params_live(f"effect_input.{name}", {f"delL_{name}:Delay (s)": s, f"delR_{name}:Delay (s)": s}, self._nodes)
         elif kind == "rnnoise":
             core.set_node_params_live(f"effect_input.{name}", {f"rnnoise_{name}:VAD Threshold (%)": self.spin_rn_vad.get_value()}, self._nodes)
+        elif kind == "deepfilter":
+            core.set_node_params_live(f"effect_input.{name}", {f"df_{name}:Attenuation Limit (dB)": self.spin_df_atten.get_value()}, self._nodes)
         elif kind == "compressor":
             core.set_node_params_live(f"effect_input.{name}", {
                 f"comp_{name}:Threshold level (dB)": self.spin_comp_th.get_value(),
@@ -580,6 +593,7 @@ class PipeWireManagerWindow(Gtk.Window):
                 return
             state["mixers"][name] = {"channels": ch}
             core.save_state(state)
+            core.reapply_all_routes()
         else:
             meta = {"type": kind, "autostart": False}
             if kind in ("wav", "sofa"):
@@ -597,6 +611,8 @@ class PipeWireManagerWindow(Gtk.Window):
                 meta["delay_ms"] = self.spin_delay.get_value()
             elif kind == "rnnoise":
                 meta["vad"] = self.spin_rn_vad.get_value()
+            elif kind == "deepfilter":
+                meta["atten_db"] = self.spin_df_atten.get_value()
             elif kind == "compressor":
                 meta["threshold"] = self.spin_comp_th.get_value()
                 meta["ratio"] = self.spin_comp_ratio.get_value()
@@ -613,7 +629,21 @@ class PipeWireManagerWindow(Gtk.Window):
             state["effects"][name] = meta
             core.save_state(state)
             core.restart_fx_process(name, conf_path)
+            core.reapply_all_routes()
 
+        self.entry_dev_name.set_text("")
+        self.entry_dev_path.set_text("")
+        self.combo_dev_type.set_active_id("bus")
+        self.combo_dev_ch.set_active_id("2")
+        self.spin_fx_gain.set_value(0.0)
+        self.spin_delay.set_value(10.0)
+        self.spin_rn_vad.set_value(50.0)
+        if hasattr(self, "spin_df_atten"):
+            self.spin_df_atten.set_value(100.0)
+        self.spin_comp_th.set_value(-18.0)
+        self.spin_comp_ratio.set_value(4.0)
+        self.spin_lim.set_value(-1.0)
+        self.fx_sofa_expander.set_expanded(False)
         self.refresh_all()
 
     def _on_edit_device(self, _btn):
@@ -650,6 +680,8 @@ class PipeWireManagerWindow(Gtk.Window):
                     self.spin_delay.set_value(float(info.get("delay_ms", 10.0)))
                 elif fx_type == "rnnoise":
                     self.spin_rn_vad.set_value(float(info.get("vad", 50.0)))
+                elif fx_type == "deepfilter":
+                    self.spin_df_atten.set_value(float(info.get("atten_db", 100.0)))
                 elif fx_type == "compressor":
                     self.spin_comp_th.set_value(float(info.get("threshold", -18.0)))
                     self.spin_comp_ratio.set_value(float(info.get("ratio", 4.0)))
@@ -685,6 +717,8 @@ class PipeWireManagerWindow(Gtk.Window):
             ok, err = core.start_fx_process(name, conf_path)
             if not ok:
                 self._show_error("Start error", err)
+            else:
+                core.reapply_all_routes()
         self.refresh_all()
 
     def _on_delete_device(self, _btn):
@@ -773,12 +807,18 @@ class PipeWireManagerWindow(Gtk.Window):
         src_meta = self._src_map.get(src_text)
         if src_meta and src_meta["tag"] in ("MIC", "BUS", "FX"):
             src_node = src_meta["name"]
-            core.link_node_to_sink_by_id(src_node, dst, True)
             state = core.load_state()
-            routes = [r for r in state.get("routes", []) if not (r["src"] == src_node and r["dst"] == dst)]
-            routes.append({"src": src_node, "tag": src_meta["tag"], "dst": dst, "method": "pw-link"})
-            state["routes"] = routes
+            new_routes = []
+            for r in state.get("routes", []):
+                if r.get("src") == src_node and r.get("dst") != dst and r.get("method") == "pw-link":
+                    core.link_node_to_sink_by_id(src_node, r["dst"], False)
+                elif not (r.get("src") == src_node and r.get("dst") == dst):
+                    new_routes.append(r)
+            new_routes.append({"src": src_node, "tag": src_meta["tag"], "dst": dst, "method": "pw-link"})
+            state["routes"] = new_routes
             core.save_state(state)
+            core.link_node_to_sink_by_id(src_node, dst, True)
+            core.reapply_all_routes()
         else:
             app_name = src_meta["label"] if src_meta else src_text
             for item in core.get_sink_inputs():
@@ -786,6 +826,8 @@ class PipeWireManagerWindow(Gtk.Window):
                     core.move_sink_input(item["id"], dst)
             if self.chk_rt_wp.get_active():
                 core.write_wp_app_rule(app_name, dst)
+        self.combo_rt_src.get_child().set_text("")
+        self.combo_rt_dst.set_active(-1)
         self.refresh_all()
 
     def _on_edit_route(self, _btn):

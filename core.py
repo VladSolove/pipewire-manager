@@ -47,6 +47,7 @@ DEFAULT_EQ_BANDS = [
 # Карта внешних LADSPA плагинов
 LADSPA_PLUGINS = {
     "rnnoise":    ("librnnoise_ladspa.so", "noise_suppressor_stereo"),
+    "deepfilter": ("libdeep_filter_ladspa.so", "deep_filter_stereo"),
     "compressor": ("sc4_1882.so", "sc4"),
     "limiter":    ("fast_lookahead_limiter_1913.so", "fastLookaheadLimiter"),
 }
@@ -84,6 +85,8 @@ def get_available_fx_types():
     ]
     if find_ladspa_plugin("rnnoise"):
         types.append(("rnnoise", "Шумоподавитель (RNNoise)"))
+    if find_ladspa_plugin("deepfilter"):
+        types.append(("deepfilter", "Шумоподавитель (DeepFilterNet)"))
     if find_ladspa_plugin("compressor"):
         types.append(("compressor", "Компрессор (SC4 LADSPA)"))
     if find_ladspa_plugin("limiter"):
@@ -698,6 +701,44 @@ def stop_fx_process(name):
     run(["systemctl", "--user", "stop", _fx_unit_name(name)])
 
 
+def reapply_all_routes(timeout=5.0):
+    """Ждёт появления портов и применяет все сохранённые pw-link маршруты."""
+    routes = [r for r in load_state().get("routes", []) if r.get("method") == "pw-link"]
+    if not routes:
+        return
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        outs = run(["pw-link", "-o"]).stdout
+        ins = run(["pw-link", "-i"]).stdout
+        if all((f"{r['src']}:" in outs) and (f"{r['dst']}:" in ins) for r in routes):
+            break
+        time.sleep(0.25)
+    for r in routes:
+        link_node_to_sink_by_id(r["src"], r["dst"], True)
+
+
+def relink_fx_routes(name, timeout=5.0):
+    """Ждёт появления портов эффекта и восстанавливает его pw-link маршруты."""
+    in_node = f"effect_input.{name}"
+    out_node = f"effect_output.{name}"
+    routes = [
+        r for r in load_state().get("routes", [])
+        if r.get("method") == "pw-link"
+        and (r.get("src") in (in_node, out_node) or r.get("dst") in (in_node, out_node))
+    ]
+    if not routes:
+        return
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        outs = run(["pw-link", "-o"]).stdout
+        ins = run(["pw-link", "-i"]).stdout
+        if all((f"{r['src']}:" in outs) and (f"{r['dst']}:" in ins) for r in routes):
+            break
+        time.sleep(0.25)
+    for r in routes:
+        link_node_to_sink_by_id(r["src"], r["dst"], True)
+
+
 def restart_fx_process(name, conf_path):
     if is_fx_running(name):
         _ensure_fx_unit(name, conf_path)
@@ -829,6 +870,28 @@ def generate_fx_conf(name, fx_type, **kw):
       }}
       capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 2 audio.position = [ FL FR ] }}
       playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+    }}
+  }}
+"""
+    elif fx_type == "deepfilter":
+        plugin = find_ladspa_plugin("deepfilter")
+        if not plugin:
+            raise RuntimeError("Плагин libdeep_filter_ladspa.so не найден")
+        atten = float(kw.get("atten_db", 100.0))
+        filter_module = f"""  {{ name = libpipewire-module-filter-chain
+    args = {{
+      node.description = "DeepFilterNet ({name})"
+      media.name       = "DeepFilterNet ({name})"
+      filter.graph = {{
+        nodes = [
+          {{ type = ladspa name = df_{name} plugin = "{plugin}" label = deep_filter_stereo
+            control = {{ "Attenuation Limit (dB)" = {atten} }} }}
+        ]
+        inputs  = [ "df_{name}:Audio In L" "df_{name}:Audio In R" ]
+        outputs = [ "df_{name}:Audio Out L" "df_{name}:Audio Out R" ]
+      }}
+      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 2 audio.position = [ FL FR ] }}
+      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
     }}
   }}
 """
