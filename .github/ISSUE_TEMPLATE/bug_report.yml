@@ -1,0 +1,15 @@
+name: Bug report
+description: Report an audio routing, effect, or UI issue
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: PipeWire state
+      description: Output of `pactl list sinks short` and `pw-link -l`
+      render: bash
