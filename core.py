@@ -160,7 +160,7 @@ def sync_state():
 
     # Очистка шин, которых нет ни в 98-*.conf, ни среди активных null-sink
     for name in list(state.get("mixers", {}).keys()):
-        conf_file = PW_CONF_DIR / f"98-{name}.conf"
+        conf_file = PW_CONF_DIR / f"98-pwm-{name}.conf"
         if not conf_file.is_file() and name not in active_sinks:
             state["mixers"].pop(name, None)
             changed = True
@@ -212,6 +212,8 @@ def get_node_id(node_name, nodes=None):
 def set_node_params_live(node_name, params_dict, nodes=None):
     """Меняет control-параметры filter-chain на лету через pw-cli set-param."""
     nid = get_node_id(node_name, nodes)
+    if nid is None:
+        nid = get_node_id(node_name, pw_dump())
     if nid is None or not params_dict:
         return False, f"Узел {node_name} не найден"
     items = []
@@ -219,7 +221,11 @@ def set_node_params_live(node_name, params_dict, nodes=None):
         items.append(f'"{k}" {float(v)}')
     payload = f'{{ params = [ {" ".join(items)} ] }}'
     r = run(["pw-cli", "set-param", str(nid), "Props", payload])
-    return r.returncode == 0, (r.stderr or r.stdout or "").strip()
+    ok = r.returncode == 0
+    msg = (r.stderr or r.stdout or "").strip()
+    if not ok:
+        print(f"[live param error] {node_name} (#{nid}): {msg}")
+    return ok, msg
 
 
 def get_ports_with_ids(direction="-o"):
@@ -294,6 +300,7 @@ def get_active_mixers(nodes=None, state=None):
 
 
 def get_routable_nodes(nodes=None, state=None):
+    """Возвращает все аудио-узлы системы: шины, эффекты, физические выходы и входы."""
     if nodes is None:
         nodes = pw_dump()
     if state is None:
@@ -305,10 +312,17 @@ def get_routable_nodes(nodes=None, state=None):
             continue
         props = (obj.get("info") or {}).get("props") or {}
         nname = props.get("node.name") or ""
+        if not nname or nname in result:
+            continue
+        mclass = props.get("media.class") or ""
         if nname.startswith("effect_input."):
             fx_name = nname.split(".", 1)[1]
             ch = int(props.get("audio.channels") or (8 if effects.get(fx_name, {}).get("type") == "sofa" else 2))
             desc = props.get("node.description") or nname
+            result[nname] = {"name": nname, "channels": ch, "desc": desc}
+        elif mclass in ("Audio/Sink", "Audio/Source"):
+            ch = int(props.get("audio.channels") or 2)
+            desc = props.get("node.description") or props.get("application.name") or nname
             result[nname] = {"name": nname, "channels": ch, "desc": desc}
     return result
 
@@ -520,27 +534,58 @@ def unload_mixer_runtime(name):
     time.sleep(0.1)
 
 
-def write_pw_mixer_conf(name, ch):
-    ch = int(ch)
-    pos_str = CHANNEL_POS_PW.get(ch, CHANNEL_POS_PW[2])
-    content = f"""context.modules = [
-    {{ name = libpipewire-module-null-sink
-      args = {{
-          node.name        = "{name}"
-          node.description = "{name}"
-          media.class      = "Audio/Sink"
-          audio.channels   = {ch}
-          audio.position   = {pos_str}
-          object.linger    = true
-      }}
+def write_pw_mixer_conf(name: str, channels: int = 2) -> Path:
+    """Создаёт изолированный drop-in 98-pwm-<name>.conf с валидацией через /tmp и spa-json-dump."""
+    import re
+    import shutil
+    import tempfile
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise ValueError(f"Invalid mixer name: {name!r}")
+
+    pw_conf_dir = Path.home() / ".config/pipewire/pipewire.conf.d"
+    pos = "[ FL FR ]" if channels == 2 else "[ FL FR FC LFE RL RR SL SR ]"
+    content = f"""context.objects = [
+    {{
+        factory = adapter
+        args = {{
+            factory.name            = support.null-audio-sink
+            node.name               = "{name}"
+            node.description        = "{name}"
+            media.class             = Audio/Sink
+            audio.position          = {pos}
+            monitor.channel-volumes = true
+        }}
     }}
 ]
 """
-    (PW_CONF_DIR / f"98-{name}.conf").write_text(content, encoding="utf-8")
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".conf", prefix=f"pwm-{name}-", dir="/tmp", delete=False, encoding="utf-8"
+    ) as f:
+        tmp_path = Path(f.name)
+        f.write(content)
 
+    try:
+        if shutil.which("spa-json-dump"):
+            chk = subprocess.run(
+                ["spa-json-dump", str(tmp_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if chk.returncode != 0:
+                raise RuntimeError(f"SPA-JSON syntax error:\n{chk.stderr.strip()}")
+
+        pw_conf_dir.mkdir(parents=True, exist_ok=True)
+        target = pw_conf_dir / f"98-pwm-{name}.conf"
+        shutil.move(str(tmp_path), str(target))
+        return target
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 def remove_pw_mixer_conf(name):
-    (PW_CONF_DIR / f"98-{name}.conf").unlink(missing_ok=True)
+    (PW_CONF_DIR / f"98-pwm-{name}.conf").unlink(missing_ok=True)
 
 
 def safe_wp_name(app_name):
@@ -701,42 +746,59 @@ def stop_fx_process(name):
     run(["systemctl", "--user", "stop", _fx_unit_name(name)])
 
 
+def expand_route_pairs(routes):
+    """Разворачивает старый (src/dst) и новый (node/inputs/outputs) форматы в пары (src, dst)."""
+    pairs = []
+    for r in routes:
+        if r.get("method") != "pw-link":
+            continue
+        if "node" in r:
+            node = r["node"]
+            out_node = node.replace("effect_input.", "effect_output.", 1) if node.startswith("effect_input.") else node
+            for s in r.get("inputs", []):
+                pairs.append((s, node))
+            for d in r.get("outputs", []):
+                pairs.append((out_node, d))
+        elif "src" in r and "dst" in r:
+            pairs.append((r["src"], r["dst"]))
+    return pairs
+
+
 def reapply_all_routes(timeout=5.0):
     """Ждёт появления портов и применяет все сохранённые pw-link маршруты."""
-    routes = [r for r in load_state().get("routes", []) if r.get("method") == "pw-link"]
-    if not routes:
+    pairs = expand_route_pairs(load_state().get("routes", []))
+    if not pairs:
         return
     deadline = time.time() + timeout
     while time.time() < deadline:
         outs = run(["pw-link", "-o"]).stdout
         ins = run(["pw-link", "-i"]).stdout
-        if all((f"{r['src']}:" in outs) and (f"{r['dst']}:" in ins) for r in routes):
+        if all((f"{s}:" in outs) and (f"{d}:" in ins) for s, d in pairs):
             break
         time.sleep(0.25)
-    for r in routes:
-        link_node_to_sink_by_id(r["src"], r["dst"], True)
+    for s, d in pairs:
+        link_node_to_sink_by_id(s, d, True)
 
 
 def relink_fx_routes(name, timeout=5.0):
     """Ждёт появления портов эффекта и восстанавливает его pw-link маршруты."""
     in_node = f"effect_input.{name}"
     out_node = f"effect_output.{name}"
-    routes = [
-        r for r in load_state().get("routes", [])
-        if r.get("method") == "pw-link"
-        and (r.get("src") in (in_node, out_node) or r.get("dst") in (in_node, out_node))
+    pairs = [
+        (s, d) for s, d in expand_route_pairs(load_state().get("routes", []))
+        if s in (in_node, out_node) or d in (in_node, out_node)
     ]
-    if not routes:
+    if not pairs:
         return
     deadline = time.time() + timeout
     while time.time() < deadline:
         outs = run(["pw-link", "-o"]).stdout
         ins = run(["pw-link", "-i"]).stdout
-        if all((f"{r['src']}:" in outs) and (f"{r['dst']}:" in ins) for r in routes):
+        if all((f"{s}:" in outs) and (f"{d}:" in ins) for s, d in pairs):
             break
         time.sleep(0.25)
-    for r in routes:
-        link_node_to_sink_by_id(r["src"], r["dst"], True)
+    for s, d in pairs:
+        link_node_to_sink_by_id(s, d, True)
 
 
 def restart_fx_process(name, conf_path):
@@ -818,8 +880,8 @@ def generate_fx_conf(name, fx_type, **kw):
         inputs  = [ "spFL_{name}:In" "spFR_{name}:In" "spFC_{name}:In" "spLFE_{name}:In" "spRL_{name}:In" "spRR_{name}:In" "spSL_{name}:In" "spSR_{name}:In" ]
         outputs = [ "mixL_{name}:Out" "mixR_{name}:Out" ]
       }}
-      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 8 audio.position = [ FL FR FC LFE RL RR SL SR ] }}
-      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink node.autoconnect = false audio.channels = 8 audio.position = [ FL FR FC LFE RL RR SL SR ] }}
+      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
     }}
   }}
 """
@@ -849,8 +911,8 @@ def generate_fx_conf(name, fx_type, **kw):
         inputs  = [ "{first}L_{name}:In" "{first}R_{name}:In" ]
         outputs = [ "{last}L_{name}:Out" "{last}R_{name}:Out" ]
       }}
-      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 2 audio.position = [ FL FR ] }}
-      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
     }}
   }}
 """
@@ -868,8 +930,8 @@ def generate_fx_conf(name, fx_type, **kw):
         inputs  = [ "delL_{name}:In" "delR_{name}:In" ]
         outputs = [ "delL_{name}:Out" "delR_{name}:Out" ]
       }}
-      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 2 audio.position = [ FL FR ] }}
-      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
     }}
   }}
 """
@@ -890,7 +952,7 @@ def generate_fx_conf(name, fx_type, **kw):
         inputs  = [ "df_{name}:Audio In L" "df_{name}:Audio In R" ]
         outputs = [ "df_{name}:Audio Out L" "df_{name}:Audio Out R" ]
       }}
-      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 2 audio.position = [ FL FR ] }}
+      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
       playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
     }}
   }}
@@ -913,8 +975,8 @@ def generate_fx_conf(name, fx_type, **kw):
         inputs  = [ "rnnoise_{name}:Input (L)" "rnnoise_{name}:Input (R)" ]
         outputs = [ "rnnoise_{name}:Output (L)" "rnnoise_{name}:Output (R)" ]
       }}
-      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 2 audio.position = [ FL FR ] }}
-      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
     }}
   }}
 """
@@ -937,8 +999,8 @@ def generate_fx_conf(name, fx_type, **kw):
         inputs  = [ "comp_{name}:Left input" "comp_{name}:Right input" ]
         outputs = [ "comp_{name}:Left output" "comp_{name}:Right output" ]
       }}
-      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 2 audio.position = [ FL FR ] }}
-      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
     }}
   }}
 """
@@ -960,8 +1022,8 @@ def generate_fx_conf(name, fx_type, **kw):
         inputs  = [ "lim_{name}:Input 1" "lim_{name}:Input 2" ]
         outputs = [ "lim_{name}:Output 1" "lim_{name}:Output 2" ]
       }}
-      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 2 audio.position = [ FL FR ] }}
-      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
     }}
   }}
 """
@@ -979,8 +1041,8 @@ def generate_fx_conf(name, fx_type, **kw):
         inputs  = [ "convL_{name}:In" "convR_{name}:In" ]
         outputs = [ "convL_{name}:Out" "convR_{name}:Out" ]
       }}
-      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink audio.channels = 2 audio.position = [ FL FR ] }}
-      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      capture.props  = {{ node.name = "effect_input.{name}" media.class = Audio/Sink node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
+      playback.props = {{ node.name = "effect_output.{name}" node.passive = true node.autoconnect = false audio.channels = 2 audio.position = [ FL FR ] }}
     }}
   }}
 """
@@ -1072,9 +1134,8 @@ def apply_preset(preset_name):
 
     # 6. Применяем pw-link маршруты (ждём, пока порты эффектов и WirePlumber поднимутся)
     time.sleep(1.5)
-    for rt in new_state.get("routes", []):
-        if rt.get("method") == "pw-link":
-            link_node_to_sink_by_id(rt["src"], rt["dst"], True)
+    for s, d in expand_route_pairs(new_state.get("routes", [])):
+        link_node_to_sink_by_id(s, d, True)
 
     # 7. Восстанавливаем громкости
     vols = data.get("volumes") or {}

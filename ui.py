@@ -3,6 +3,7 @@ ui.py — GTK3 interface for pipewire-manager (4 tabs: Overview, Devices, Routes
 Includes full RU/EN i18n via context menu and accessible TreeView tables.
 """
 import re
+import threading
 from pathlib import Path
 
 import gi
@@ -24,10 +25,12 @@ class PipeWireManagerWindow(Gtk.Window):
         self._syncing_ov = False
         self.lang = core.load_state().get("lang") or i18n.detect_system_lang()
 
+        self.root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(self.root_box)
+        self.menubar = self._build_menubar()
+        self.root_box.pack_start(self.menubar, False, False, 0)
         self.notebook = Gtk.Notebook()
-        self.add(self.notebook)
-        self.connect("button-press-event", self._on_context_menu_button)
-        self.connect("popup-menu", self._on_context_menu_popup)
+        self.root_box.pack_start(self.notebook, True, True, 0)
 
         self._build_all_tabs()
         self.connect("show", lambda *_: self._on_dev_type_changed(None))
@@ -42,6 +45,19 @@ class PipeWireManagerWindow(Gtk.Window):
         self._build_tab_devices()
         self._build_tab_routes()
         self._build_tab_presets()
+
+    def _build_menubar(self):
+        bar = Gtk.MenuBar()
+        item_lang = Gtk.MenuItem.new_with_mnemonic(f"_{self._t('menu_lang')}")
+        sub = Gtk.Menu()
+        for code, title in (("ru", "Русский"), ("en", "English")):
+            mi = Gtk.CheckMenuItem(label=title)
+            mi.set_active(self.lang == code)
+            mi.connect("activate", lambda _w, c=code: self._set_lang(c))
+            sub.append(mi)
+        item_lang.set_submenu(sub)
+        bar.append(item_lang)
+        return bar
 
     def _on_context_menu_button(self, _widget, event):
         if event.button == 3:
@@ -78,9 +94,12 @@ class PipeWireManagerWindow(Gtk.Window):
         state["lang"] = code
         core.save_state(state)
         cur_page = self.notebook.get_current_page()
-        self.remove(self.notebook)
+        self.root_box.remove(self.menubar)
+        self.root_box.remove(self.notebook)
+        self.menubar = self._build_menubar()
+        self.root_box.pack_start(self.menubar, False, False, 0)
         self.notebook = Gtk.Notebook()
-        self.add(self.notebook)
+        self.root_box.pack_start(self.notebook, True, True, 0)
         self._build_all_tabs()
         self.show_all()
         self._on_dev_type_changed(None)
@@ -141,8 +160,6 @@ class PipeWireManagerWindow(Gtk.Window):
 
             lbl_vol = Gtk.Label(label=self._t("lbl_vol"), xalign=0)
             scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 150, 1)
-            lbl_vol.set_mnemonic_widget(scale)
-            scale.get_accessible().set_name(self._t("lbl_vol"))
             lbl_vol.set_mnemonic_widget(scale)
             scale.get_accessible().set_name(self._t("lbl_vol"))
             scale.set_value(100)
@@ -297,6 +314,19 @@ class PipeWireManagerWindow(Gtk.Window):
         fill("sink-input", apps)
 
     # -------------------- Tab 2: Devices --------------------
+    def _make_row(self, label_text, widget, extra_widget=None):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl = Gtk.Label(label=label_text, xalign=0)
+        lbl.set_size_request(190, -1)
+        lbl.set_mnemonic_widget(widget)
+        if not isinstance(widget, Gtk.ComboBox):
+            widget.get_accessible().set_name(label_text.rstrip(":"))
+        row.pack_start(lbl, False, False, 0)
+        row.pack_start(widget, True, True, 0)
+        if extra_widget is not None:
+            row.pack_start(extra_widget, False, False, 0)
+        return row, lbl
+
     def _build_tab_devices(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_border_width(8)
@@ -431,36 +461,33 @@ class PipeWireManagerWindow(Gtk.Window):
         self.spin_lim.set_value(-1.0)
         self.spin_lim.connect("value-changed", self._on_live_simple_changed)
 
-        grid.attach(Gtk.Label(label=f"{self._t('col_name')} (node.name):", xalign=0), 0, 0, 1, 1)
-        grid.attach(self.entry_dev_name, 1, 0, 2, 1)
-        grid.attach(Gtk.Label(label=f"{self._t('col_type')}:", xalign=0), 0, 1, 1, 1)
-        grid.attach(self.combo_dev_type, 1, 1, 2, 1)
-        grid.attach(self.lbl_dev_ch, 0, 2, 1, 1)
-        grid.attach(self.combo_dev_ch, 1, 2, 2, 1)
-        self.dev_path_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.dev_path_box.set_hexpand(True)
-        self.dev_path_box.pack_start(self.entry_dev_path, True, True, 0)
-        self.dev_path_box.pack_start(self.btn_dev_browse, False, False, 0)
-        self.lbl_dev_path.set_mnemonic_widget(self.entry_dev_path)
-        self.entry_dev_path.get_accessible().set_name("IR file")
-        grid.attach(self.lbl_dev_path, 0, 3, 1, 1)
-        grid.attach(self.dev_path_box, 1, 3, 2, 1)
-        grid.attach(self.lbl_fx_gain, 0, 4, 1, 1)
-        grid.attach(self.spin_fx_gain, 1, 4, 1, 1)
-        grid.attach(self.fx_sofa_expander, 0, 5, 3, 1)
-        grid.attach(self.eq_box, 0, 6, 3, 1)
-        grid.attach(self.lbl_delay, 0, 7, 1, 1)
-        grid.attach(self.spin_delay, 1, 7, 1, 1)
-        grid.attach(self.lbl_rn_vad, 0, 8, 1, 1)
-        grid.attach(self.spin_rn_vad, 1, 8, 1, 1)
-        grid.attach(self.lbl_comp, 0, 9, 1, 1)
-        grid.attach(self.comp_box, 1, 9, 2, 1)
-        grid.attach(self.lbl_lim, 0, 10, 1, 1)
-        grid.attach(self.spin_lim, 1, 10, 1, 1)
-        grid.attach(self.lbl_df_atten, 0, 11, 1, 1)
-        grid.attach(self.spin_df_atten, 1, 11, 1, 1)
+        form_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        form_box.set_border_width(8)
 
-        frame.add(grid)
+        self.row_dev_name, _ = self._make_row(f"{self._t('col_name')} (node.name):", self.entry_dev_name)
+        self.row_dev_type, _ = self._make_row(f"{self._t('col_type')}:", self.combo_dev_type)
+        self.row_dev_ch, self.lbl_dev_ch = self._make_row("Channels:" if self.lang == "en" else "Каналы:", self.combo_dev_ch)
+        self.row_dev_path, self.lbl_dev_path = self._make_row("IR file:" if self.lang == "en" else "Файл импульса:", self.entry_dev_path, self.btn_dev_browse)
+        self.row_fx_gain, self.lbl_fx_gain = self._make_row("Gain (dB):", self.spin_fx_gain)
+        self.row_delay, self.lbl_delay = self._make_row("Delay (ms):" if self.lang == "en" else "Задержка (мс):", self.spin_delay)
+        self.row_rn_vad, self.lbl_rn_vad = self._make_row("VAD Threshold (%):", self.spin_rn_vad)
+        if hasattr(self, "spin_df_atten"):
+            self.row_df_atten, self.lbl_df_atten = self._make_row("Attenuation Limit (dB):", self.spin_df_atten)
+        self.row_comp, self.lbl_comp = self._make_row("Threshold (dB) / Ratio:", self.comp_box)
+        self.row_lim, self.lbl_lim = self._make_row("Limit (dB):", self.spin_lim)
+
+        for r in [
+            self.row_dev_name, self.row_dev_type, self.row_dev_ch,
+            self.row_dev_path, self.row_fx_gain, self.fx_sofa_expander,
+            self.eq_box, self.row_delay, self.row_rn_vad,
+        ]:
+            form_box.pack_start(r, False, False, 0)
+        if hasattr(self, "row_df_atten"):
+            form_box.pack_start(self.row_df_atten, False, False, 0)
+        form_box.pack_start(self.row_comp, False, False, 0)
+        form_box.pack_start(self.row_lim, False, False, 0)
+
+        frame.add(form_box)
         box.pack_start(frame, False, False, 0)
 
         btns = Gtk.Box(spacing=8)
@@ -485,25 +512,24 @@ class PipeWireManagerWindow(Gtk.Window):
     def _on_dev_type_changed(self, _combo):
         kind = self.combo_dev_type.get_active_id() or "bus"
         for w, vis in [
-            (self.lbl_dev_ch, kind == "bus"),
+            (self.row_dev_ch, kind == "bus"),
             (self.combo_dev_ch, kind == "bus"),
-            (self.lbl_dev_path, kind in ("wav", "sofa")),
-            (self.dev_path_box, kind in ("wav", "sofa")),
+            (self.row_dev_path, kind in ("wav", "sofa")),
             (self.entry_dev_path, kind in ("wav", "sofa")),
             (self.btn_dev_browse, kind in ("wav", "sofa")),
-            (self.lbl_fx_gain, kind in ("wav", "sofa")),
+            (self.row_fx_gain, kind in ("wav", "sofa")),
             (self.spin_fx_gain, kind in ("wav", "sofa")),
             (self.fx_sofa_expander, kind == "sofa"),
             (self.eq_box, kind == "eq"),
-            (self.lbl_delay, kind == "delay"),
+            (self.row_delay, kind == "delay"),
             (self.spin_delay, kind == "delay"),
-            (self.lbl_rn_vad, kind == "rnnoise"),
+            (self.row_rn_vad, kind == "rnnoise"),
             (self.spin_rn_vad, kind == "rnnoise"),
-            (self.lbl_df_atten, kind == "deepfilter"),
+            (self.row_df_atten, kind == "deepfilter"),
             (self.spin_df_atten, kind == "deepfilter"),
-            (self.lbl_comp, kind == "compressor"),
+            (self.row_comp, kind == "compressor"),
             (self.comp_box, kind == "compressor"),
-            (self.lbl_lim, kind == "limiter"),
+            (self.row_lim, kind == "limiter"),
             (self.spin_lim, kind == "limiter"),
         ]:
             w.set_no_show_all(True)
@@ -593,7 +619,7 @@ class PipeWireManagerWindow(Gtk.Window):
                 return
             state["mixers"][name] = {"channels": ch}
             core.save_state(state)
-            core.reapply_all_routes()
+            threading.Thread(target=core.reapply_all_routes, daemon=True).start()
         else:
             meta = {"type": kind, "autostart": False}
             if kind in ("wav", "sofa"):
@@ -629,7 +655,7 @@ class PipeWireManagerWindow(Gtk.Window):
             state["effects"][name] = meta
             core.save_state(state)
             core.restart_fx_process(name, conf_path)
-            core.reapply_all_routes()
+            threading.Thread(target=core.reapply_all_routes, daemon=True).start()
 
         self.entry_dev_name.set_text("")
         self.entry_dev_path.set_text("")
@@ -718,7 +744,7 @@ class PipeWireManagerWindow(Gtk.Window):
             if not ok:
                 self._show_error("Start error", err)
             else:
-                core.reapply_all_routes()
+                threading.Thread(target=core.reapply_all_routes, daemon=True).start()
         self.refresh_all()
 
     def _on_delete_device(self, _btn):
@@ -743,45 +769,69 @@ class PipeWireManagerWindow(Gtk.Window):
     def _build_tab_routes(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_border_width(8)
+        self._rt_syncing = False
 
-        self.routes_store = Gtk.ListStore(str, str, str, str, str, str)
+        # Таблица: 1 строка = 1 правило на микшер (node, inputs_str, outputs_str, status)
+        self.routes_store = Gtk.ListStore(str, str, str, str)
         self.routes_view = Gtk.TreeView(model=self.routes_store)
-        for idx, col_key in enumerate(["col_src", "col_type", "col_dst", "col_status", "col_method"]):
-            col = Gtk.TreeViewColumn(self._t(col_key), Gtk.CellRendererText(), text=idx)
-            col.set_expand(idx in (0, 2))
+        self.routes_view.set_tooltip_column(1)
+        for idx, col_key in enumerate(["col_name", "col_inputs", "col_outputs", "col_status"]):
+            renderer = Gtk.CellRendererText()
+            if idx in (0, 1, 2):
+                renderer.set_property("ellipsize", Pango.EllipsizeMode.END)
+            col = Gtk.TreeViewColumn(self._t(col_key), renderer, text=idx)
+            col.set_resizable(True)
+            if idx == 0:
+                col.set_fixed_width(220)
+                col.set_max_width(300)
+            elif idx in (1, 2):
+                col.set_expand(True)
             self.routes_view.append_column(col)
-        sw = Gtk.ScrolledWindow()
-        sw.set_vexpand(True)
-        sw.add(self.routes_view)
-        box.pack_start(sw, True, True, 0)
 
-        frame = Gtk.Frame(label=self._t("frame_route"))
-        grid = Gtk.Grid(column_spacing=8, row_spacing=6)
-        grid.set_border_width(8)
+        sw_tbl = Gtk.ScrolledWindow()
+        sw_tbl.set_vexpand(True)
+        sw_tbl.set_min_content_height(120)
+        sw_tbl.add(self.routes_view)
+        box.pack_start(sw_tbl, True, True, 0)
 
-        self.combo_rt_src = Gtk.ComboBoxText.new_with_entry()
-        self.combo_rt_src.set_hexpand(True)
-        self.combo_rt_dst = Gtk.ComboBoxText()
-        self.combo_rt_dst.set_hexpand(True)
-        self.chk_rt_wp = Gtk.CheckButton(label=self._t("chk_wp_rule"))
-        self.chk_rt_wp.set_active(True)
-        self.chk_rt_wp.set_no_show_all(True)
-        self.combo_rt_src.connect("changed", self._on_rt_src_changed)
-        self.combo_rt_src.get_child().connect("changed", self._on_rt_src_changed)
+        # Выбор микшера / эффекта / физического выхода
+        self.combo_rt_target = Gtk.ComboBoxText()
+        row_tgt, _ = self._make_row(self._t("lbl_target_node"), self.combo_rt_target)
+        box.pack_start(row_tgt, False, False, 0)
 
-        grid.attach(Gtk.Label(label=f"{self._t('col_src')}:", xalign=0), 0, 0, 1, 1)
-        grid.attach(self.combo_rt_src, 1, 0, 1, 1)
-        grid.attach(Gtk.Label(label=f"{self._t('col_dst')}:", xalign=0), 0, 1, 1, 1)
-        grid.attach(self.combo_rt_dst, 1, 1, 1, 1)
-        grid.attach(self.chk_rt_wp, 0, 2, 2, 1)
-        frame.add(grid)
-        box.pack_start(frame, False, False, 0)
+        # Два вертикальных списка чекбоксов (Входы сверху, Выходы снизу)
+        self.rt_in_store = Gtk.ListStore(bool, str, str)   # active, label, node_name
+        self.rt_out_store = Gtk.ListStore(bool, str, str)  # active, label, node_name
+
+        for sec_key, store, cb_toggle in [
+            ("sec_rt_inputs", self.rt_in_store, self._on_rt_in_toggled),
+            ("sec_rt_outputs", self.rt_out_store, self._on_rt_out_toggled),
+        ]:
+            frame = Gtk.Frame(label=self._t(sec_key))
+            view = Gtk.TreeView(model=store)
+            view.set_headers_visible(False)
+
+            r_chk = Gtk.CellRendererToggle()
+            r_chk.connect("toggled", cb_toggle)
+            view.append_column(Gtk.TreeViewColumn("", r_chk, active=0))
+
+            r_txt = Gtk.CellRendererText()
+            r_txt.set_property("ellipsize", Pango.EllipsizeMode.END)
+            c_txt = Gtk.TreeViewColumn("", r_txt, text=1)
+            c_txt.set_expand(True)
+            view.append_column(c_txt)
+
+            sw = Gtk.ScrolledWindow()
+            sw.set_min_content_height(110)
+            sw.add(view)
+            frame.add(sw)
+            box.pack_start(frame, True, True, 0)
 
         btns = Gtk.Box(spacing=8)
         for key, cb in [
-            ("btn_apply_save", self._on_apply_route),
-            ("btn_edit", self._on_edit_route),
-            ("btn_delete", self._on_delete_route),
+            ("btn_save", self._on_save_mixer_rule),
+            ("btn_edit", self._on_edit_mixer_rule),
+            ("btn_delete", self._on_delete_mixer_rule),
         ]:
             b = Gtk.Button(label=self._t(key))
             b.connect("clicked", cb)
@@ -791,97 +841,207 @@ class PipeWireManagerWindow(Gtk.Window):
         btns.pack_end(btn_refresh, False, False, 0)
         box.pack_start(btns, False, False, 0)
 
+        self.routes_view.get_selection().connect("changed", self._on_rt_table_selected)
+        self.combo_rt_target.connect("changed", self._on_rt_target_changed)
         self.notebook.append_page(box, Gtk.Label(label=self._t("tab_routes")))
 
-    def _on_rt_src_changed(self, *_args):
-        src_text = self.combo_rt_src.get_child().get_text().strip()
-        src_meta = getattr(self, "_src_map", {}).get(src_text)
-        is_non_app = bool(src_meta and src_meta["tag"] in ("MIC", "BUS", "FX"))
-        self.chk_rt_wp.set_visible(not is_non_app)
-
-    def _on_apply_route(self, _btn):
-        src_text = self.combo_rt_src.get_child().get_text().strip()
-        dst = self.combo_rt_dst.get_active_id()
-        if not src_text or not dst:
+    def _on_rt_table_selected(self, selection):
+        if self._rt_syncing:
             return
-        src_meta = self._src_map.get(src_text)
-        if src_meta and src_meta["tag"] in ("MIC", "BUS", "FX"):
-            src_node = src_meta["name"]
-            state = core.load_state()
-            new_routes = []
-            for r in state.get("routes", []):
-                if r.get("src") == src_node and r.get("dst") != dst and r.get("method") == "pw-link":
-                    core.link_node_to_sink_by_id(src_node, r["dst"], False)
-                elif not (r.get("src") == src_node and r.get("dst") == dst):
-                    new_routes.append(r)
-            new_routes.append({"src": src_node, "tag": src_meta["tag"], "dst": dst, "method": "pw-link"})
-            state["routes"] = new_routes
-            core.save_state(state)
-            core.link_node_to_sink_by_id(src_node, dst, True)
-            core.reapply_all_routes()
-        else:
-            app_name = src_meta["label"] if src_meta else src_text
-            for item in core.get_sink_inputs():
-                if (item["app_name"] or item["node_name"] or "") == app_name:
-                    core.move_sink_input(item["id"], dst)
-            if self.chk_rt_wp.get_active():
-                core.write_wp_app_rule(app_name, dst)
-        self.combo_rt_src.get_child().set_text("")
-        self.combo_rt_dst.set_active(-1)
-        self.refresh_all()
+        model, treeiter = selection.get_selected()
+        if not treeiter:
+            return
+        node_name = model[treeiter][0]
+        self._rt_syncing = True
+        try:
+            self.combo_rt_target.set_active_id(node_name)
+        finally:
+            self._rt_syncing = False
+        self._refresh_rt_checkboxes()
 
-    def _on_edit_route(self, _btn):
+    def _on_rt_target_changed(self, _combo):
+        if self._rt_syncing:
+            return
+        self._refresh_rt_checkboxes()
+
+    def _on_rt_in_toggled(self, _cell, path):
+        target = self.combo_rt_target.get_active_id()
+        if not target:
+            return
+        it = self.rt_in_store.get_iter(path)
+        new_val = not self.rt_in_store[it][0]
+        self.rt_in_store[it][0] = new_val
+        core.link_node_to_sink_by_id(self.rt_in_store[it][2], target, new_val)
+
+    def _on_rt_out_toggled(self, _cell, path):
+        target = self.combo_rt_target.get_active_id()
+        if not target:
+            return
+        out_node = target.replace("effect_input.", "effect_output.", 1) if target.startswith("effect_input.") else target
+        it = self.rt_out_store.get_iter(path)
+        new_val = not self.rt_out_store[it][0]
+        self.rt_out_store[it][0] = new_val
+        core.link_node_to_sink_by_id(out_node, self.rt_out_store[it][2], new_val)
+
+    def _on_save_mixer_rule(self, _btn):
+        node = self.combo_rt_target.get_active_id()
+        if not node:
+            return
+        new_in = [row[2] for row in self.rt_in_store if row[0]]
+        new_out = [row[2] for row in self.rt_out_store if row[0]]
+        if not new_in and not new_out:
+            msg = (
+                "Select at least one input or output."
+                if self.lang == "en"
+                else "Отметьте хотя бы один вход или выход."
+            )
+            self._show_error(self._t("tab_routes"), msg)
+            return
+
+        state = core.load_state()
+        kept_routes = [r for r in state.get("routes", []) if r.get("node") != node]
+        kept_routes.append({
+            "node": node,
+            "inputs": new_in,
+            "outputs": new_out,
+            "method": "pw-link",
+        })
+        state["routes"] = kept_routes
+        core.save_state(state)
+        self._state = state
+        self._refresh_rt_table()
+
+    def _on_edit_mixer_rule(self, _btn):
         model, treeiter = self.routes_view.get_selection().get_selected()
         if not treeiter:
             return
-        self.combo_rt_src.get_child().set_text(model[treeiter][0])
-        self.combo_rt_dst.set_active_id(model[treeiter][2])
+        node = model[treeiter][0]
+        self._rt_syncing = True
+        try:
+            self.combo_rt_target.set_active_id(node)
+        finally:
+            self._rt_syncing = False
+        self._refresh_rt_checkboxes()
 
-    def _on_delete_route(self, _btn):
+    def _on_delete_mixer_rule(self, _btn):
         model, treeiter = self.routes_view.get_selection().get_selected()
         if not treeiter:
             return
-        src, _tag, dst, _status, method, wp_path = [model[treeiter][i] for i in range(6)]
-        if method == "WirePlumber":
-            if wp_path:
-                core.delete_wp_rule(wp_path)
+        node = model[treeiter][0]
+        out_node = node.replace("effect_input.", "effect_output.", 1) if node.startswith("effect_input.") else node
+
+        # 1. Разрываем все живые pw-link связи этого узла (даже если их нет в state.json)
+        links = core.get_links_map()
+        for s in list(links.get(node, {}).get("in", set())):
+            core.link_node_to_sink_by_id(s, node, False)
+        for d in list(links.get(out_node, {}).get("out", set())):
+            core.link_node_to_sink_by_id(out_node, d, False)
+
+        # 2. Удаляем сохранённое правило из state.json
+        state = core.load_state()
+        kept = []
+        for r in state.get("routes", []):
+            if r.get("node") == node:
+                for s in r.get("inputs", []):
+                    core.link_node_to_sink_by_id(s, node, False)
+                for d in r.get("outputs", []):
+                    core.link_node_to_sink_by_id(out_node, d, False)
             else:
-                core.remove_wp_app_rule(src)
-        else:
-            core.link_node_to_sink_by_id(src, dst, False)
-            state = core.load_state()
-            state["routes"] = [r for r in state.get("routes", []) if not (r["src"] == src and r["dst"] == dst)]
-            core.save_state(state)
-        self.refresh_all()
+                kept.append(r)
+        state["routes"] = kept
+        core.save_state(state)
+        self._state = state
+        self._refresh_rt_table()
+        self._refresh_rt_checkboxes()
+
+    def _refresh_rt_table(self):
+        links = core.get_links_map()
+        prev_sel = None
+        m, ti = self.routes_view.get_selection().get_selected()
+        if ti:
+            prev_sel = m[ti][0]
+
+        # Собираем сохранённые правила из state.json
+        saved_map = {}
+        for r in self._state.get("routes", []):
+            if "node" not in r:
+                continue
+            saved_map[r["node"]] = {
+                "in": set(r.get("inputs", [])),
+                "out": set(r.get("outputs", [])),
+            }
+
+        # Объединяем с живыми связями всех маршрутизируемых узлов системы
+        all_targets = set(saved_map.keys())
+        routable = core.get_routable_nodes(self._nodes, self._state)
+        for node in routable.keys():
+            out_node = node.replace("effect_input.", "effect_output.", 1) if node.startswith("effect_input.") else node
+            live_in = links.get(node, {}).get("in", set())
+            live_out = links.get(out_node, {}).get("out", set())
+            if live_in or live_out:
+                all_targets.add(node)
+
+        self._rt_syncing = True
+        try:
+            self.routes_store.clear()
+            reselect = None
+            for node in sorted(all_targets):
+                out_node = node.replace("effect_input.", "effect_output.", 1) if node.startswith("effect_input.") else node
+                cur_in = set(saved_map.get(node, {}).get("in", set())) | set(links.get(node, {}).get("in", set()))
+                cur_out = set(saved_map.get(node, {}).get("out", set())) | set(links.get(out_node, {}).get("out", set()))
+                ins = ", ".join(sorted(cur_in)) or "—"
+                outs = ", ".join(sorted(cur_out)) or "—"
+                is_active = (node in links) or (out_node in links)
+                status = self._t("active") if is_active else self._t("offline")
+                it = self.routes_store.append([node, ins, outs, status])
+                if prev_sel and node == prev_sel:
+                    reselect = it
+            if reselect:
+                self.routes_view.get_selection().select_iter(reselect)
+        finally:
+            self._rt_syncing = False
+
+    def _refresh_rt_checkboxes(self):
+        target = self.combo_rt_target.get_active_id()
+        self.rt_in_store.clear()
+        self.rt_out_store.clear()
+        if not target:
+            return
+        out_node = target.replace("effect_input.", "effect_output.", 1) if target.startswith("effect_input.") else target
+        links = core.get_links_map()
+        cur_in = set(links.get(target, {}).get("in", set()))
+        cur_out = set(links.get(out_node, {}).get("out", set()))
+
+        for r in self._state.get("routes", []):
+            if r.get("node") == target:
+                cur_in.update(r.get("inputs", []))
+                cur_out.update(r.get("outputs", []))
+
+        for it in core.get_sources(self._nodes, exclude_node=target, active_mixers=self._active_mixers):
+            self.rt_in_store.append([it["name"] in cur_in, f"[{it['tag']}] {it['label']}", it["name"]])
+        for d in core.get_destinations(self._nodes, exclude_node=target):
+            self.rt_out_store.append([d["name"] in cur_out, f"[{d['tag']}] {d['label']}", d["name"]])
 
     def refresh_routes_tab(self):
-        self.routes_store.clear()
-        active_apps = {it["app_name"] or it["node_name"] for it in core.get_sink_inputs()}
-        for r in core.list_wp_rules():
-            st = self._t("active") if r["app"] in active_apps else self._t("offline")
-            self.routes_store.append([r["app"], "APP", r["target"], st, "WirePlumber", r["path"]])
-        for rt in self._state.get("routes", []):
-            self.routes_store.append([rt["src"], rt.get("tag", "LINK"), rt["dst"], self._t("active"), "pw-link", ""])
-
-        self._src_map = {}
-        prev_src = self.combo_rt_src.get_child().get_text().strip()
-        self.combo_rt_src.remove_all()
-        for it in core.get_sources(self._nodes, active_mixers=self._active_mixers):
-            key = f"[{it['tag']}] {it['label']}"
-            self._src_map[key] = it
-            self._src_map[it["name"]] = it
-            self._src_map[it["label"]] = it
-            self.combo_rt_src.append_text(key)
-        if prev_src:
-            self.combo_rt_src.get_child().set_text(prev_src)
-        self._on_rt_src_changed()
-
-        prev_dst = self.combo_rt_dst.get_active_id()
-        self.combo_rt_dst.remove_all()
-        for d in core.get_destinations(self._nodes):
-            self.combo_rt_dst.append(d["name"], f"[{d['tag']}] {d['label']} ({d['name']})")
-        if prev_dst:
-            self.combo_rt_dst.set_active_id(prev_dst)
+        self._rt_syncing = True
+        try:
+            prev_tgt = self.combo_rt_target.get_active_id()
+            self.combo_rt_target.remove_all()
+            targets = core.get_routable_nodes(self._nodes, self._state)
+            for s in core.get_all_sinks(self._nodes):
+                if s["name"] not in targets:
+                    targets[s["name"]] = s
+            for name in sorted(targets.keys()):
+                desc = targets[name].get("desc") or name
+                self.combo_rt_target.append(name, f"{desc} ({name})" if desc != name else name)
+            if prev_tgt and prev_tgt in targets:
+                self.combo_rt_target.set_active_id(prev_tgt)
+            elif targets:
+                self.combo_rt_target.set_active(0)
+        finally:
+            self._rt_syncing = False
+        self._refresh_rt_table()
+        self._refresh_rt_checkboxes()
 
     # -------------------- Tab 4: Presets --------------------
     def _build_tab_presets(self):
@@ -1005,12 +1165,12 @@ class PipeWireManagerWindow(Gtk.Window):
 
         self.dev_store.clear()
         all_names = set(self._active_mixers.keys()) | set(self._state.get("mixers", {}).keys())
-        for f in core.PW_CONF_DIR.glob("98-*.conf"):
-            all_names.add(f.stem.replace("98-", "", 1))
+        for f in core.PW_CONF_DIR.glob("98-pwm-*.conf"):
+            all_names.add(f.stem.replace("98-pwm-", "", 1))
         for m in sorted(all_names):
             ch = self._active_mixers.get(m, {}).get("channels") or self._state.get("mixers", {}).get(m, {}).get("channels", 2)
             status = self._t("active") if m in self._active_mixers else self._t("only_conf")
-            persist = self._t("yes") if (core.PW_CONF_DIR / f"98-{m}.conf").exists() else self._t("no")
+            persist = self._t("yes") if (core.PW_CONF_DIR / f"98-pwm-{m}.conf").exists() else self._t("no")
             self.dev_store.append([m, self._t("bus"), f"{ch}ch", status, persist, ""])
 
         for name, info in sorted(self._state.get("effects", {}).items()):
